@@ -2,6 +2,9 @@ name: Build StackChan DSH body firmware
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - firmware/ram-and-camera
 
 permissions:
   contents: read

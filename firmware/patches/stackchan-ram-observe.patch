@@ -1,0 +1,82 @@
+diff --git a/firmware/main/hal/hal_local_mcp.cpp b/firmware/main/hal/hal_local_mcp.cpp
+index 600627a..7920487 100644
+--- a/firmware/main/hal/hal_local_mcp.cpp
++++ b/firmware/main/hal/hal_local_mcp.cpp
+@@ -13,6 +13,7 @@
+ #include <stackchan/stackchan.h>
+ #include <apps/common/common.h>
+ #include <esp_http_server.h>
++#include <esp_heap_caps.h>
+ #include <cJSON.h>
+ #include <freertos/FreeRTOS.h>
+ #include <freertos/task.h>
+@@ -211,6 +212,69 @@ static bool _dispatch_tool(const std::string& name, cJSON* args, cJSON* result,
+         return true;
+     }
+ 
++    if (name == "ram_report") {
++        // Read-only diagnostic snapshot. Capture the heap values before adding
++        // cJSON objects so the report does not count its own response buffers.
++        const size_t internal_free    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
++        const size_t internal_min     = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
++        const size_t internal_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
++        const size_t dma_free         = heap_caps_get_free_size(MALLOC_CAP_DMA);
++        const size_t dma_min          = heap_caps_get_minimum_free_size(MALLOC_CAP_DMA);
++        const size_t dma_largest      = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
++        const size_t spiram_free      = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
++        const size_t spiram_min       = heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM);
++        const size_t spiram_largest   = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
++
++        cJSON_AddNumberToObject(
++            result,
++            "uptime_ms",
++            static_cast<double>(xTaskGetTickCount()) * static_cast<double>(portTICK_PERIOD_MS));
++
++        auto add_heap = [&](const char* group, size_t free_bytes, size_t minimum, size_t largest) {
++            cJSON* heap = cJSON_CreateObject();
++            if (heap == nullptr) return;
++            cJSON_AddNumberToObject(heap, "free", static_cast<double>(free_bytes));
++            cJSON_AddNumberToObject(heap, "minimum_since_boot", static_cast<double>(minimum));
++            cJSON_AddNumberToObject(heap, "largest_free_block", static_cast<double>(largest));
++            cJSON_AddItemToObject(result, group, heap);
++        };
++        add_heap("internal", internal_free, internal_min, internal_largest);
++        add_heap("dma", dma_free, dma_min, dma_largest);
++        add_heap("spiram", spiram_free, spiram_min, spiram_largest);
++
++        constexpr UBaseType_t kMaxTasks = 64;
++        TaskStatus_t* tasks = static_cast<TaskStatus_t*>(
++            heap_caps_malloc(kMaxTasks * sizeof(TaskStatus_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++        cJSON* task_array = cJSON_CreateArray();
++        if (task_array != nullptr) {
++            cJSON_AddItemToObject(result, "tasks", task_array);
++        }
++        if (tasks == nullptr) {
++            cJSON_AddStringToObject(result, "tasks_error", "no psram buffer for task snapshot");
++        } else if (task_array != nullptr) {
++            const UBaseType_t task_count = uxTaskGetSystemState(tasks, kMaxTasks, nullptr);
++            cJSON_AddNumberToObject(result, "task_count", static_cast<double>(task_count));
++            for (UBaseType_t i = 0; i < task_count; ++i) {
++                cJSON* item = cJSON_CreateObject();
++                if (item == nullptr) break;
++                cJSON_AddStringToObject(item, "name", tasks[i].pcTaskName);
++                cJSON_AddNumberToObject(item, "state", static_cast<double>(tasks[i].eCurrentState));
++                cJSON_AddNumberToObject(item, "priority", static_cast<double>(tasks[i].uxCurrentPriority));
++                cJSON_AddNumberToObject(
++                    item,
++                    "stack_free_words",
++                    static_cast<double>(tasks[i].usStackHighWaterMark));
++                cJSON_AddNumberToObject(
++                    item,
++                    "stack_free_bytes",
++                    static_cast<double>(tasks[i].usStackHighWaterMark) * static_cast<double>(sizeof(StackType_t)));
++                cJSON_AddItemToArray(task_array, item);
++            }
++        }
++        if (tasks != nullptr) heap_caps_free(tasks);
++        return true;
++    }
++
+     error = "unknown tool: " + name;
+     return false;
+ }

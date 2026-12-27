@@ -20,6 +20,9 @@ jobs:
       - name: Apply local body-control patch
         run: git apply firmware/patches/stackchan-local-mcp.patch
 
+      - name: Apply RAM observation patch
+        run: git apply firmware/patches/stackchan-ram-observe.patch
+
       - name: Apply Yan Su avatar patch
         run: git apply firmware/patches/stackchan-avatar.patch
 

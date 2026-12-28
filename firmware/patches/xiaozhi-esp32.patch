@@ -367,35 +367,6 @@ index 7f7582b..b3dabb2 100644
      if (!IsPlaybackDrainedLocked() || playback_drained_notified_) {
          return false;
      }
-diff --git a/main/audio/engines/afe_audio_engine.cc b/main/audio/engines/afe_audio_engine.cc
-index 3823d10..ffe1657 100644
---- a/main/audio/engines/afe_audio_engine.cc
-+++ b/main/audio/engines/afe_audio_engine.cc
-@@ -219,14 +219,22 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
-         return false;
-     }
- 
--    processing_task_ = xTaskCreateStatic(
-+    // Like the Opus task, this task uses the FPU and would otherwise be pinned to
-+    // whichever core it first runs on. Core 0 is already loaded by audio_input,
-+    // so keep the fetch side (VAD and WakeNet) on core 1.
-+#if CONFIG_FREERTOS_UNICORE
-+    const BaseType_t processing_task_core = tskNO_AFFINITY;
-+#else
-+    const BaseType_t processing_task_core = 1;
-+#endif
-+    processing_task_ = xTaskCreateStaticPinnedToCore(
-         [](void* arg) {
-             auto* engine = static_cast<AfeAudioEngine*>(arg);
-             engine->ProcessingTask();
-             vTaskDelete(nullptr);
-         },
-         "audio_afe", kProcessingTaskStackSize, this, 3, processing_task_stack_,
--        processing_task_buffer_);
-+        processing_task_buffer_, processing_task_core);
-     if (processing_task_ == nullptr) {
-         ESP_LOGE(TAG, "Failed to create AFE processing task, internal free=%u largest=%u",
-                  heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
 diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
 index f8b510f..65aa31d 100644
 --- a/main/audio/audio_service.h
@@ -445,8 +416,37 @@ index f8b510f..65aa31d 100644
  };
  
  #endif
+diff --git a/main/audio/engines/afe_audio_engine.cc b/main/audio/engines/afe_audio_engine.cc
+index 3823d10..ffe1657 100644
+--- a/main/audio/engines/afe_audio_engine.cc
++++ b/main/audio/engines/afe_audio_engine.cc
+@@ -219,14 +219,22 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
+         return false;
+     }
+ 
+-    processing_task_ = xTaskCreateStatic(
++    // Like the Opus task, this task uses the FPU and would otherwise be pinned to
++    // whichever core it first runs on. Core 0 is already loaded by audio_input,
++    // so keep the fetch side (VAD and WakeNet) on core 1.
++#if CONFIG_FREERTOS_UNICORE
++    const BaseType_t processing_task_core = tskNO_AFFINITY;
++#else
++    const BaseType_t processing_task_core = 1;
++#endif
++    processing_task_ = xTaskCreateStaticPinnedToCore(
+         [](void* arg) {
+             auto* engine = static_cast<AfeAudioEngine*>(arg);
+             engine->ProcessingTask();
+             vTaskDelete(nullptr);
+         },
+         "audio_afe", kProcessingTaskStackSize, this, 3, processing_task_stack_,
+-        processing_task_buffer_);
++        processing_task_buffer_, processing_task_core);
+     if (processing_task_ == nullptr) {
+         ESP_LOGE(TAG, "Failed to create AFE processing task, internal free=%u largest=%u",
+                  heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
 diff --git a/main/boards/common/esp_video.cc b/main/boards/common/esp_video.cc
-index 2f31a49..4cf6f63 100644
+index 2f31a49..43eec90 100644
 --- a/main/boards/common/esp_video.cc
 +++ b/main/boards/common/esp_video.cc
 @@ -1,6 +1,7 @@
@@ -517,7 +517,20 @@ index 2f31a49..4cf6f63 100644
      // 显示预览图片
      auto display = Board::GetInstance().GetDisplay();
      if (display != nullptr) {
-@@ -943,6 +956,9 @@ bool EspVideo::SetVFlip(bool enabled) {
+@@ -930,7 +943,7 @@ bool EspVideo::SetVFlip(bool enabled) {
+  * 问题对图像进行AI分析并返回结果。
+  *
+  * 实现特点：
+- * - 使用独立线程编码JPEG，与主线程分离
++ * - 在当前调用任务中编码 JPEG，避免额外创建编码线程的任务栈
+  * - 采用分块传输编码(chunked transfer encoding)优化内存使用
+  * - 通过队列机制实现编码线程和发送线程的数据同步
+  * - 支持设备ID、客户端ID和认证令牌的HTTP头部配置
+@@ -939,10 +952,12 @@ bool EspVideo::SetVFlip(bool enabled) {
+  * @return 成功时返回服务器的 JSON 响应，失败时返回可读错误信息
+  *
+  * @note 调用此函数前必须先调用SetExplainUrl()设置服务器URL
+- * @note 函数会等待之前的编码线程完成后再开始新的处理
   * @warning 如果摄像头缓冲区为空或网络连接失败，将返回错误信息
   */
  std::expected<std::string, std::string> EspVideo::Explain(const std::string& question) {
@@ -527,7 +540,7 @@ index 2f31a49..4cf6f63 100644
      if (explain_url_.empty()) {
          return std::unexpected("Image explain URL or token is not set");
      }
-@@ -954,41 +970,70 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
+@@ -954,41 +969,57 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
          return std::unexpected("Failed to create JPEG queue");
      }
  
@@ -548,6 +561,9 @@ index 2f31a49..4cf6f63 100644
 -                    if (chunk.data == nullptr) {
 -                        ESP_LOGE(TAG, "Failed to allocate %zu bytes for JPEG chunk", len);
 -                        chunk.len = 0;
+-                    } else {
+-                        memcpy(chunk.data, data, len);
+-                    }
 +    auto log_memory = [](const char* stage) {
 +        constexpr uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 +        ESP_LOGI(
@@ -566,61 +582,46 @@ index 2f31a49..4cf6f63 100644
 +        ~MemoryReport() { report("request_done"); }
 +    } memory_report{log_memory};
 +    log_memory("encode_start");
-+    bool encoded = false;
-+    try {
-+        encoder_thread_ = std::thread([this, jpeg_queue, &encoded]() {
-+            uint16_t w = frame_.width ? frame_.width : 320;
-+            uint16_t h = frame_.height ? frame_.height : 240;
-+            v4l2_pix_fmt_t enc_fmt = frame_.format;
-+            encoded = image_to_jpeg_cb(
-+                frame_.data, frame_.len, w, h, enc_fmt, 80,
-+                [](void* arg, size_t index, const void* data, size_t len) -> size_t {
-+                    auto jpeg_queue = static_cast<QueueHandle_t>(arg);
-+                    JpegChunk chunk = {.data = nullptr, .len = len};
-+                    if (index == 0 && data != nullptr && len > 0) {
-+                        chunk.data = (uint8_t*)heap_caps_aligned_alloc(
-+                            16, len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-+                        if (chunk.data == nullptr) {
-+                            ESP_LOGE(TAG, "Failed to allocate %zu bytes for JPEG chunk", len);
-+                            chunk.len = 0;
-+                        } else {
-+                            memcpy(chunk.data, data, len);
-+                        }
-                     } else {
--                        memcpy(chunk.data, data, len);
-+                        chunk.len = 0;  // Sentinel or error
-                     }
--                } else {
++    uint16_t w = frame_.width ? frame_.width : 320;
++    uint16_t h = frame_.height ? frame_.height : 240;
++    v4l2_pix_fmt_t enc_fmt = frame_.format;
++    const bool encoded = image_to_jpeg_cb(
++        frame_.data, frame_.len, w, h, enc_fmt, 80,
++        [](void* arg, size_t index, const void* data, size_t len) -> size_t {
++            auto jpeg_queue = static_cast<QueueHandle_t>(arg);
++            JpegChunk chunk = {.data = nullptr, .len = len};
++            if (index == 0 && data != nullptr && len > 0) {
++                chunk.data = (uint8_t*)heap_caps_aligned_alloc(
++                    16, len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++                if (chunk.data == nullptr) {
++                    ESP_LOGE(TAG, "Failed to allocate %zu bytes for JPEG chunk", len);
++                    chunk.len = 0;
+                 } else {
 -                    chunk.len = 0;  // Sentinel or error
--                }
-+                    xQueueSend(jpeg_queue, &chunk, portMAX_DELAY);
-+                    return len;
-+                },
-+                jpeg_queue);
-+
-+            if (!encoded) {
-+                JpegChunk chunk = {.data = nullptr, .len = 0};
-                 xQueueSend(jpeg_queue, &chunk, portMAX_DELAY);
++                    memcpy(chunk.data, data, len);
+                 }
+-                xQueueSend(jpeg_queue, &chunk, portMAX_DELAY);
 -                return len;
 -            },
 -            jpeg_queue);
-+            }
-+        });
-+    } catch (const std::exception&) {
-+        vQueueDelete(jpeg_queue);
-+        log_memory("encoder_task_failed");
-+        return std::unexpected("Not enough memory to start the JPEG encoder");
-+    }
- 
+-
 -        if (!ok) {
 -            JpegChunk chunk = {.data = nullptr, .len = 0};
--            xQueueSend(jpeg_queue, &chunk, portMAX_DELAY);
++            } else {
++                chunk.len = 0;  // Sentinel or error
++            }
+             xQueueSend(jpeg_queue, &chunk, portMAX_DELAY);
 -        }
 -    });
-+    // The pinned encoder emits one complete JPEG and an end marker. Its queue
-+    // cannot fill before join. Reclaim codec scratch space and the task stack
-+    // before TCP allocates its receive task from internal RAM.
-+    encoder_thread_.join();
++            return len;
++        },
++        jpeg_queue);
++    if (!encoded) {
++        JpegChunk chunk = {.data = nullptr, .len = 0};
++        xQueueSend(jpeg_queue, &chunk, portMAX_DELAY);
++    }
++    // The pinned encoder emits one complete JPEG and an end marker. Reclaim
++    // codec scratch space before TCP allocates its receive task.
 +    log_memory("encode_done");
  
 -    auto drain_jpeg_queue = [this, jpeg_queue]() {
@@ -628,7 +629,7 @@ index 2f31a49..4cf6f63 100644
          JpegChunk chunk;
          while (xQueueReceive(jpeg_queue, &chunk, portMAX_DELAY) == pdPASS) {
              if (chunk.data != nullptr) {
-@@ -997,12 +1042,24 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
+@@ -997,12 +1028,24 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
                  break;
              }
          }
@@ -654,7 +655,7 @@ index 2f31a49..4cf6f63 100644
      // 构造multipart/form-data请求体
      std::string boundary = "----ESP32_CAMERA_BOUNDARY";
  
-@@ -1016,13 +1073,15 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
+@@ -1016,13 +1059,15 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
      http->SetHeader("Transfer-Encoding", "chunked");
      if (auto opened = http->Open("POST", explain_url_); !opened) {
          ESP_LOGE(TAG, "Failed to connect to explain URL: %s", opened.error().ToString().c_str());
@@ -672,7 +673,7 @@ index 2f31a49..4cf6f63 100644
              return true;
          }
          return false;
-@@ -1077,8 +1136,6 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
+@@ -1077,8 +1122,6 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
          }
          total_sent += chunk.len;
      }
@@ -681,7 +682,7 @@ index 2f31a49..4cf6f63 100644
      // 清理队列
      vQueueDelete(jpeg_queue);
  
-@@ -1114,14 +1171,26 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
+@@ -1114,14 +1157,26 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
          return std::unexpected("Failed to upload photo");
      }
  
@@ -911,46 +912,6 @@ index 4b034b4..1028e73 100644
      virtual ~CoreS3AudioCodec();
  
      virtual void SetOutputVolume(int volume) override;
-diff --git a/main/protocols/mqtt_protocol.cc b/main/protocols/mqtt_protocol.cc
-index 75c4209..65d8caf 100644
---- a/main/protocols/mqtt_protocol.cc
-+++ b/main/protocols/mqtt_protocol.cc
-@@ -360,6 +360,9 @@ bool MqttProtocol::OpenAudioChannel() {
-             if (sequence <= remote_sequence_) {
-                 return;
-             }
-+#ifdef CONFIG_STACKCHAN_AI_AUDIO_METRICS
-+            packet->missing_before = sequence - remote_sequence_ - 1;
-+#endif
-             remote_sequence_ = sequence;
-         }
-         last_incoming_time_ = std::chrono::steady_clock::now();
-diff --git a/main/protocols/protocol.h b/main/protocols/protocol.h
-index cfa0dd2..c0f4455 100644
---- a/main/protocols/protocol.h
-+++ b/main/protocols/protocol.h
-@@ -1,6 +1,10 @@
- #ifndef PROTOCOL_H
- #define PROTOCOL_H
- 
-+#ifdef ESP_PLATFORM
-+#include "sdkconfig.h"
-+#endif
-+
- #include <cJSON.h>
- #include <chrono>
- #include <functional>
-@@ -13,6 +17,10 @@ struct AudioStreamPacket {
-     uint32_t timestamp = 0;
-     uint32_t playback_id = 0;
-     uint32_t media_position_ms = 0;
-+#ifdef CONFIG_STACKCHAN_AI_AUDIO_METRICS
-+    uint32_t missing_before = UINT32_MAX;  // WebSocket has no sequence field.
-+    uint32_t reply_id = 0;                 // Assigned only to incoming TTS audio.
-+#endif
-     std::vector<uint8_t> payload;
- };
- 
 diff --git a/main/ota.cc b/main/ota.cc
 index 124d333..5d0c002 100644
 --- a/main/ota.cc
@@ -1011,3 +972,43 @@ index eda3fd7..ce17ee5 100644
      bool has_serial_number_ = false;
      bool has_activation_challenge_ = false;
      std::string current_version_;
+diff --git a/main/protocols/mqtt_protocol.cc b/main/protocols/mqtt_protocol.cc
+index 75c4209..65d8caf 100644
+--- a/main/protocols/mqtt_protocol.cc
++++ b/main/protocols/mqtt_protocol.cc
+@@ -360,6 +360,9 @@ bool MqttProtocol::OpenAudioChannel() {
+             if (sequence <= remote_sequence_) {
+                 return;
+             }
++#ifdef CONFIG_STACKCHAN_AI_AUDIO_METRICS
++            packet->missing_before = sequence - remote_sequence_ - 1;
++#endif
+             remote_sequence_ = sequence;
+         }
+         last_incoming_time_ = std::chrono::steady_clock::now();
+diff --git a/main/protocols/protocol.h b/main/protocols/protocol.h
+index cfa0dd2..c0f4455 100644
+--- a/main/protocols/protocol.h
++++ b/main/protocols/protocol.h
+@@ -1,6 +1,10 @@
+ #ifndef PROTOCOL_H
+ #define PROTOCOL_H
+ 
++#ifdef ESP_PLATFORM
++#include "sdkconfig.h"
++#endif
++
+ #include <cJSON.h>
+ #include <chrono>
+ #include <functional>
+@@ -13,6 +17,10 @@ struct AudioStreamPacket {
+     uint32_t timestamp = 0;
+     uint32_t playback_id = 0;
+     uint32_t media_position_ms = 0;
++#ifdef CONFIG_STACKCHAN_AI_AUDIO_METRICS
++    uint32_t missing_before = UINT32_MAX;  // WebSocket has no sequence field.
++    uint32_t reply_id = 0;                 // Assigned only to incoming TTS audio.
++#endif
+     std::vector<uint8_t> payload;
+ };
+ 

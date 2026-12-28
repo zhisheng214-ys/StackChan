@@ -175,7 +175,7 @@ index f2b9a00..68f01d1 100644
      ListeningMode GetDefaultListeningMode() const;
      
 diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
-index 7f7582b..181f52b 100644
+index 7f7582b..70dc37b 100644
 --- a/main/audio/audio_service.cc
 +++ b/main/audio/audio_service.cc
 @@ -1,5 +1,8 @@
@@ -208,7 +208,7 @@ index 7f7582b..181f52b 100644
              vTaskDelete(NULL);
          },
 -        "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_);
-+        "opus_codec", 2048 * 8, this, 2, &opus_codec_task_handle_, opus_codec_core);
++        "opus_codec", 2048 * 10, this, 2, &opus_codec_task_handle_, opus_codec_core);
  }
  
  void AudioService::Stop() {

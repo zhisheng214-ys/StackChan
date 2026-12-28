@@ -175,7 +175,7 @@ index f2b9a00..68f01d1 100644
      ListeningMode GetDefaultListeningMode() const;
      
 diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
-index 7f7582b..b3dabb2 100644
+index 7f7582b..181f52b 100644
 --- a/main/audio/audio_service.cc
 +++ b/main/audio/audio_service.cc
 @@ -1,5 +1,8 @@
@@ -208,7 +208,7 @@ index 7f7582b..b3dabb2 100644
              vTaskDelete(NULL);
          },
 -        "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_);
-+        "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_, opus_codec_core);
++        "opus_codec", 2048 * 8, this, 2, &opus_codec_task_handle_, opus_codec_core);
  }
  
  void AudioService::Stop() {
@@ -912,41 +912,6 @@ index 4b034b4..1028e73 100644
      virtual ~CoreS3AudioCodec();
  
      virtual void SetOutputVolume(int volume) override;
-diff --git a/main/mcp_server.cc b/main/mcp_server.cc
-index 171f24b..fff92b1 100644
---- a/main/mcp_server.cc
-+++ b/main/mcp_server.cc
-@@ -103,6 +103,30 @@ void McpServer::AddCommonTools() {
-                     // Lower the priority to do the camera capture
-                     TaskPriorityReset priority_reset(1);
- 
-+                    // The opus task alone reserves 24KB of internal RAM. Pause
-+                    // audio while the camera captures and uploads so the explain
-+                    // HTTP connection and its receive task can allocate.
-+                    auto& audio = Application::GetInstance().GetAudioService();
-+                    const bool restore_voice_processing = audio.IsAudioProcessorRunning();
-+                    const bool restore_wake_word = audio.IsWakeWordRunning();
-+                    struct AudioRestore {
-+                        AudioService* service;
-+                        bool voice_processing;
-+                        bool wake_word;
-+                        ~AudioRestore() {
-+                            service->Start();
-+                            if (voice_processing) {
-+                                service->EnableVoiceProcessing(true);
-+                            }
-+                            if (wake_word) {
-+                                service->EnableWakeWordDetection(true);
-+                            }
-+                        }
-+                    } audio_restore{&audio, restore_voice_processing, restore_wake_word};
-+                    audio.Stop();
-+                    // Let the audio tasks observe the stop and release their stacks.
-+                    vTaskDelay(pdMS_TO_TICKS(100));
-+
-                     if (!camera->Capture()) {
-                         return std::unexpected("Failed to capture photo");
-                     }
 diff --git a/main/ota.cc b/main/ota.cc
 index 124d333..5d0c002 100644
 --- a/main/ota.cc

@@ -32,6 +32,9 @@ jobs:
       - name: Apply WiFi reuse patch
         run: git apply firmware/patches/stackchan-wifi-reuse.patch
 
+      - name: Apply servo torque-on-move patch
+        run: git apply firmware/patches/stackchan-torque-on-move.patch
+
       - name: Decode Yan Su portrait for firmware
         working-directory: firmware/main/stackchan/avatar/skins/default
         run: |

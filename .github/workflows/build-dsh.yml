@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - firmware/ram-and-camera
+      - firmware/voice-safe-camera
 
 permissions:
   contents: read
@@ -63,14 +63,12 @@ jobs:
           print(f'generated {len(jpg)} bytes')
           PY
 
-      - name: Generate local MCP token
+      - name: Configure ephemeral build-only credentials
         working-directory: firmware
         run: |
           set -euo pipefail
-          token="$(openssl rand -hex 24)"
-          printf 'CONFIG_STACKCHAN_LOCAL_MCP_TOKEN="%s"\n' "$token" > sdkconfig.defaults.local
-          printf 'CONFIG_OTA_URL="http://192.168.31.179:8003/xiaozhi/ota/"\n' >> sdkconfig.defaults.local
-          printf '%s' "$token" > local-mcp-token.txt
+          printf 'CONFIG_STACKCHAN_LOCAL_MCP_TOKEN="%s"\n' "$(openssl rand -hex 24)" > sdkconfig.defaults.local
+          printf 'CONFIG_OTA_URL="http://127.0.0.1:8003/xiaozhi/ota/"\n' >> sdkconfig.defaults.local
 
       - name: Build firmware in ESP-IDF 6.1
         working-directory: firmware
@@ -82,15 +80,7 @@ jobs:
             espressif/idf:v6.1 \
             idf.py build
 
-      - name: Upload firmware and token
-        uses: actions/upload-artifact@v4
-        with:
-          name: stackchan-dsh-body-build
-          retention-days: 14
-          path: |
-            firmware/build/*.bin
-            firmware/build/*.elf
-            firmware/build/*.json
-            firmware/build/bootloader/bootloader.bin
-            firmware/build/partition_table/partition-table.bin
-            firmware/local-mcp-token.txt
+      - name: Record validation result (no binary or credentials published)
+        run: |
+          test -s firmware/build/stack-chan.bin
+          echo "Compile check passed. Not a deployable image." >> "$GITHUB_STEP_SUMMARY"
